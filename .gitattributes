@@ -1,0 +1,3 @@
+# LF in the repo and on every checkout, also on Windows with core.autocrlf=true: the patch is
+# applied inside the Linux build, and a CRLF copy no longer matches Answer's source.
+* text=auto eol=lf

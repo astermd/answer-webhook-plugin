@@ -1,0 +1,11 @@
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Go
+/vendor/
+*.test
+*.out
+coverage.*

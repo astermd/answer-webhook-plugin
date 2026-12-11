@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Go tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then echo "Not gofmt-formatted:"; echo "$unformatted"; exit 1; fi
+      - name: go mod tidy
+        run: go mod tidy -diff
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: go test -race -count=1 ./...
+
+  patch:
+    name: Patch applies to Answer ${{ matrix.answer }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Supported Answer releases: keep in step with release.yml and the README
+        answer: ["2.0.0", "2.0.1", "2.0.2", "2.0.3"]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Apply patches/ to Answer's source
+        run: |
+          version="${{ matrix.answer }}"
+          dir=patches; if [ -d "patches/${version}" ]; then dir="patches/${version}"; fi
+          git clone --quiet --depth 1 --branch "v${version}" https://github.com/apache/answer "$RUNNER_TEMP/answer"
+          for p in "$dir"/*.patch; do
+            echo "Checking $p against Answer v${version}"
+            git -C "$RUNNER_TEMP/answer" apply --check "$GITHUB_WORKSPACE/$p"
+          done
+
+  image:
+    name: Docker image (Answer ${{ matrix.answer }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        answer: ["2.0.0", "2.0.1", "2.0.2", "2.0.3"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          build-args: ANSWER_VERSION=${{ matrix.answer }}
+          tags: answer-webhook:ci
+          cache-from: type=gha,scope=ci-${{ matrix.answer }}
+          cache-to: type=gha,mode=max,scope=ci-${{ matrix.answer }}
+      - name: The plugin is compiled in, on the right Answer
+        run: |
+          version="$(grep -E '^\s*Version\s*=' plugin.go | sed -E 's/.*"(.*)".*/\1/')"
+          plugins="$(docker run --rm --entrypoint answer answer-webhook:ci plugin)"
+          echo "$plugins"
+          echo "$plugins" | grep -F "webhook[${version}]"
+          docker run --rm --entrypoint answer answer-webhook:ci --version | tee /dev/stderr | grep -F "answer version ${{ matrix.answer }}"

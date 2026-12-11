@@ -1,0 +1,170 @@
+diff --git a/cmd/wire_gen.go b/cmd/wire_gen.go
+index 9fe134ed..ec62245d 100644
+--- a/cmd/wire_gen.go
++++ b/cmd/wire_gen.go
+@@ -234,7 +234,7 @@ func initApplication(debug bool, serverConf *conf.Server, dbConf *data.Database,
+ 	searchService := content.NewSearchService(searchParser, searchRepo)
+ 	searchController := controller.NewSearchController(searchService, captchaService)
+ 	reviewActivityRepo := activity.NewReviewActivityRepo(dataData, activityRepo, userRankRepo, configService)
+-	contentRevisionService := content.NewRevisionService(revisionRepo, userCommon, questionCommon, answerService, objService, questionRepo, answerRepo, tagRepo, tagCommonService, noticequeueService, service, reportRepo, reviewService, reviewActivityRepo)
++	contentRevisionService := content.NewRevisionService(revisionRepo, userCommon, questionCommon, answerService, objService, questionRepo, answerRepo, tagRepo, tagCommonService, noticequeueService, service, reportRepo, reviewService, reviewActivityRepo, externalNotificationService)
+ 	revisionController := controller.NewRevisionController(contentRevisionService, rankService)
+ 	rankController := controller.NewRankController(rankService)
+ 	userAdminRepo := user.NewUserAdminRepo(dataData, authRepo)
+diff --git a/internal/service/content/question_service.go b/internal/service/content/question_service.go
+index bc3ac0bb..bbb16f02 100644
+--- a/internal/service/content/question_service.go
++++ b/internal/service/content/question_service.go
+@@ -1068,6 +1068,7 @@ func (qs *QuestionService) UpdateQuestion(ctx context.Context, req *schema.Quest
+ 		})
+ 		qs.eventQueueService.Send(ctx, schema.NewEvent(constant.EventQuestionUpdate, req.UserID).TID(question.ID).
+ 			QID(question.ID, question.UserID))
++		qs.newQuestionNotificationService.NotifyQuestionEdited(question.ID, question.Title, question.UserID, req.UserID)
+ 	}
+ 
+ 	questionInfo, err = qs.GetQuestion(ctx, question.ID, question.UserID, req.QuestionPermission)
+diff --git a/internal/service/content/revision_service.go b/internal/service/content/revision_service.go
+index 66e6181f..3d98b2ab 100644
+--- a/internal/service/content/revision_service.go
++++ b/internal/service/content/revision_service.go
+@@ -35,6 +35,7 @@ import (
+ 	"github.com/apache/answer/internal/service/activityqueue"
+ 	answercommon "github.com/apache/answer/internal/service/answer_common"
+ 	"github.com/apache/answer/internal/service/noticequeue"
++	"github.com/apache/answer/internal/service/notification"
+ 	"github.com/apache/answer/internal/service/object_info"
+ 	questioncommon "github.com/apache/answer/internal/service/question_common"
+ 	"github.com/apache/answer/internal/service/report_common"
+@@ -67,6 +68,7 @@ type RevisionService struct {
+ 	reportRepo               report_common.ReportRepo
+ 	reviewService            *review.ReviewService
+ 	reviewActivity           activity.ReviewActivityRepo
++	externalNotification     *notification.ExternalNotificationService
+ }
+ 
+ func NewRevisionService(
+@@ -84,6 +86,7 @@ func NewRevisionService(
+ 	reportRepo report_common.ReportRepo,
+ 	reviewService *review.ReviewService,
+ 	reviewActivity activity.ReviewActivityRepo,
++	externalNotification *notification.ExternalNotificationService,
+ ) *RevisionService {
+ 	return &RevisionService{
+ 		revisionRepo:             revisionRepo,
+@@ -100,6 +103,7 @@ func NewRevisionService(
+ 		reportRepo:               reportRepo,
+ 		reviewService:            reviewService,
+ 		reviewActivity:           reviewActivity,
++		externalNotification:     externalNotification,
+ 	}
+ }
+ 
+@@ -228,6 +232,7 @@ func (rs *RevisionService) revisionAuditQuestion(ctx context.Context, revisionit
+ 			RevisionID:       revisionitem.ID,
+ 			OriginalObjectID: revisionitem.ObjectID,
+ 		})
++		rs.externalNotification.NotifyQuestionEdited(question.ID, question.Title, dbquestion.UserID, revisionitem.UserID)
+ 	}
+ 	return nil
+ }
+diff --git a/internal/service/notification/question_edited_notification.go b/internal/service/notification/question_edited_notification.go
+new file mode 100644
+index 00000000..aa4a0195
+--- /dev/null
++++ b/internal/service/notification/question_edited_notification.go
+@@ -0,0 +1,95 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one
++ * or more contributor license agreements.  See the NOTICE file
++ * distributed with this work for additional information
++ * regarding copyright ownership.  The ASF licenses this file
++ * to you under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance
++ * with the License.  You may obtain a copy of the License at
++ *
++ *   http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing,
++ * software distributed under the License is distributed on an
++ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++ * KIND, either express or implied.  See the License for the
++ * specific language governing permissions and limitations
++ * under the License.
++ */
++
++package notification
++
++import (
++	"context"
++
++	"github.com/apache/answer/internal/base/translator"
++	"github.com/apache/answer/pkg/display"
++	"github.com/apache/answer/plugin"
++	"github.com/segmentfault/pacman/log"
++)
++
++// NotifyQuestionEdited tells notification plugins that an edit of a question was saved: a direct
++// edit, or a queued one once approved. plugin.NotificationUpdateQuestion exists but nothing sent it
++// to plugins. Receivers are each plugin's new-question subscribers, minus the question's author.
++// It runs in the background: saving an edit never waits for a plugin.
++func (ns *ExternalNotificationService) NotifyQuestionEdited(questionID, title, authorUserID, editorUserID string) {
++	go func() {
++		defer func() {
++			if r := recover(); r != nil {
++				log.Errorf("question edited notification for %s failed: %v", questionID, r)
++			}
++		}()
++		ns.notifyQuestionEdited(context.Background(), questionID, title, authorUserID, editorUserID)
++	}()
++}
++
++func (ns *ExternalNotificationService) notifyQuestionEdited(ctx context.Context,
++	questionID, title, authorUserID, editorUserID string) {
++	siteInfo, err := ns.siteInfoService.GetSiteGeneral(ctx)
++	if err != nil {
++		log.Errorf("get site general info failed: %v", err)
++		return
++	}
++	seoInfo, err := ns.siteInfoService.GetSiteSeo(ctx)
++	if err != nil {
++		log.Errorf("get site seo info failed: %v", err)
++		return
++	}
++	raw := plugin.NotificationMessage{
++		Type:          plugin.NotificationUpdateQuestion,
++		QuestionTitle: title,
++		QuestionUrl:   display.QuestionURL(seoInfo.Permalink, siteInfo.SiteUrl, questionID, title),
++	}
++	if interfaceInfo, err := ns.siteInfoService.GetSiteInterface(ctx); err == nil {
++		raw.ReceiverLang = interfaceInfo.Language
++	}
++	if len(editorUserID) > 0 {
++		editor, exist, err := ns.userRepo.GetByUserID(ctx, editorUserID)
++		if err != nil {
++			log.Errorf("get trigger user basic info failed: %v", err)
++		} else if exist {
++			raw.TriggerUserID = editor.ID
++			raw.TriggerUserDisplayName = editor.DisplayName
++			raw.TriggerUserUrl = display.UserURL(siteInfo.SiteUrl, editor.Username)
++		}
++	}
++
++	_ = plugin.CallNotification(func(fn plugin.Notification) error {
++		for _, receiverUserID := range fn.GetNewQuestionSubscribers() {
++			if len(receiverUserID) == 0 || receiverUserID == authorUserID {
++				continue
++			}
++			msg := raw
++			msg.ReceiverUserID = receiverUserID
++			if userInfo, _, _ := ns.userRepo.GetByUserID(ctx, receiverUserID); userInfo != nil &&
++				len(userInfo.Language) > 0 && userInfo.Language != translator.DefaultLangOption {
++				msg.ReceiverLang = userInfo.Language
++			}
++			if login, exist, err := ns.userExternalLoginRepo.GetByUserID(ctx, fn.Info().SlugName, receiverUserID); err == nil && exist {
++				msg.ReceiverExternalID = login.ExternalID
++			}
++			fn.Notify(msg)
++		}
++		return nil
++	})
++}

@@ -1,0 +1,14 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: monthly
+    ignore:
+      # Pinned to the Answer release in the Dockerfile; upgraded together (see CONTRIBUTING.md)
+      - dependency-name: github.com/apache/answer
+      - dependency-name: github.com/segmentfault/pacman

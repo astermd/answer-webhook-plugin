@@ -1,0 +1,35 @@
+plugin:
+  webhook:
+    backend:
+      info:
+        name:
+          other: Webhook
+        description:
+          other: Sends a signed webhook (HTTP POST, JSON) the moment a question is posted or edited.
+      config:
+        webhook_url:
+          title:
+            other: Webhook URL
+          description:
+            other: Where to send each event (http:// or https://). It receives a POST with a JSON body.
+        secret:
+          title:
+            other: Signing secret
+          description:
+            other: A long random string your receiver also knows. Every request is signed with it (HMAC-SHA256, X-Answer-Webhook-Signature header).
+        receiver_user_id:
+          title:
+            other: Receiver user ID
+          description:
+            other: The numeric ID of an Answer user that never asks questions, such as a dedicated bot account. Answer routes question events to plugins through a user, and skips questions that user posts.
+        events:
+          title:
+            other: Send a webhook when
+          description:
+            other: Tick at least one question event. Pings report the plugin's health and any lost messages.
+          new_question:
+            other: A new question is posted
+          question_edited:
+            other: A question is edited
+          ping:
+            other: Ping at start-up, on save and after 5 quiet minutes

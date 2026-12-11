@@ -1,0 +1,139 @@
+name: Release
+
+# Push a tag vX.Y.Z (matching Version in plugin.go) to publish one image per supported Answer
+# release to GHCR, and a GitHub release whose notes are that version's CHANGELOG.md section.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/answer-webhook
+  # The Answer release that `latest` points to: the newest in the matrix below
+  LATEST_ANSWER: "2.0.3"
+
+jobs:
+  check:
+    name: Check the tag and run the tests
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        name: The tag matches plugin.go and CHANGELOG.md
+        run: |
+          version="$(grep -E '^\s*Version\s*=' plugin.go | sed -E 's/.*"(.*)".*/\1/')"
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} but plugin.go says ${version}"; exit 1
+          fi
+          grep -q "^## \[${version}\]" CHANGELOG.md || { echo "::error::no CHANGELOG.md entry for ${version}"; exit 1; }
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go vet ./... && go test -race -count=1 ./...
+
+  build:
+    name: Image ${{ matrix.answer }} (${{ matrix.arch }})
+    needs: check
+    strategy:
+      fail-fast: true
+      matrix:
+        # Supported Answer releases: keep in step with ci.yml and the README
+        answer: ["2.0.0", "2.0.1", "2.0.2", "2.0.3"]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          build-args: ANSWER_VERSION=${{ matrix.answer }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=release-${{ matrix.answer }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.answer }}-${{ matrix.arch }}
+      - name: Keep the digest
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.answer }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          retention-days: 1
+
+  publish:
+    name: Publish ${{ matrix.answer }}
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        answer: ["2.0.0", "2.0.1", "2.0.2", "2.0.3"]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digest-${{ matrix.answer }}-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the multi-platform image
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          tags=(-t "${IMAGE}:${{ matrix.answer }}-${{ needs.check.outputs.version }}" -t "${IMAGE}:${{ matrix.answer }}")
+          if [ "${{ matrix.answer }}" = "${LATEST_ANSWER}" ]; then tags+=(-t "${IMAGE}:latest"); fi
+          sources=()
+          for digest in *; do sources+=("${IMAGE}@sha256:${digest}"); done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "${IMAGE}:${{ matrix.answer }}-${{ needs.check.outputs.version }}"
+
+  release:
+    name: GitHub release
+    needs: [check, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${{ needs.check.outputs.version }}"
+          awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {on=1; next} on && /^(## \[|\[.*\]: )/ {exit} on' CHANGELOG.md > notes.md
+          {
+            echo
+            echo "### Images (amd64, arm64)"
+            echo
+            echo "Pick the tag that matches your Answer version:"
+            echo
+            for a in 2.0.0 2.0.1 2.0.2 2.0.3; do echo "- \`${IMAGE}:${a}-${version}\`"; done
+          } >> notes.md
+          gh release create "$GITHUB_REF_NAME" --title "v${version}" --notes-file notes.md
